@@ -121,6 +121,13 @@ async def _database_readiness() -> dict[str, Any]:
 async def _owner_read_model_readiness() -> dict[str, Any]:
     try:
         snapshot = await OwnerSnapshotService().build_snapshot()
+        if snapshot.containment.status != "PASS":
+            return {
+                "status": "UNKNOWN",
+                "reason_code": "CONTAINMENT_EVIDENCE_NOT_MEASURED",
+                "generation_id": str(snapshot.read_models.generation_id),
+                "source_watermark": snapshot.source.source_watermark,
+            }
         return {
             "status": "PASS",
             "reason_code": "OWNER_READ_MODEL_ACTIVE",
@@ -144,6 +151,8 @@ async def _owner_read_model_readiness() -> dict[str, Any]:
             "reason_code": "OWNER_READ_MODEL_UNAVAILABLE",
             "error_type": type(exc).__name__,
         }
+
+
 @router.get("/health/ready")
 async def health_ready() -> JSONResponse:
     containment_status = "PASS"

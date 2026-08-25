@@ -28,7 +28,11 @@ FORBIDDEN_PATHS = {
 
 def test_production_route_inventory_has_no_phase2_surface() -> None:
     app = main.create_app()
-    paths = {route.path for route in app.routes}
+    paths = {
+        path
+        for route in app.routes
+        if isinstance(path := getattr(route, "path", None), str)
+    }
 
     assert not (paths & FORBIDDEN_PATHS)
     assert {"/health", "/webhook/log", "/signals/latest"} <= paths
@@ -49,7 +53,9 @@ def test_production_route_inventory_has_no_phase2_surface() -> None:
         ("finnhub_api_key", "forbidden-key"),
     ],
 )
-def test_startup_configuration_rejects_phase2_capability(field: str, value: object) -> None:
+def test_startup_configuration_rejects_phase2_capability(
+    field: str, value: object
+) -> None:
     values = {
         "phase1_observe_only": True,
         "signalthrottle_mode": "phase1",
@@ -63,7 +69,7 @@ def test_startup_configuration_rejects_phase2_capability(field: str, value: obje
     }
 
     with pytest.raises(ValidationError, match="Observer containment violation"):
-        Settings(_env_file=None, **values)
+        Settings.model_validate(values)
 
 
 def test_phase1_runtime_modules_do_not_import_phase2_components() -> None:
@@ -107,3 +113,28 @@ def test_health_declares_zero_execution_authority() -> None:
     assert payload["observer_authority"] == "OBSERVATIONAL_ONLY"
     assert payload["containment_profile"] == "PHASE1_OBSERVE_ONLY"
     assert payload["execution_allowed"] is False
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"observer_pipeline_enabled": True},
+        {"observer_commit_sha": "A" * 40},
+        {"observer_commit_sha": "abc123"},
+        {"observer_commit_sha": f" {'a' * 40}"},
+        {"observer_pipeline_poll_seconds": 0},
+    ],
+)
+def test_observer_activation_configuration_is_fail_closed(values: dict) -> None:
+    with pytest.raises(ValidationError, match="Observer containment violation"):
+        Settings(**values)
+
+
+def test_observer_activation_accepts_exact_lowercase_commit() -> None:
+    configured = Settings(
+        observer_pipeline_enabled=True,
+        observer_commit_sha="a" * 40,
+    )
+
+    assert configured.observer_pipeline_enabled is True
+    assert configured.observer_commit_sha == "a" * 40

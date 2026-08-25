@@ -90,6 +90,8 @@ def test_owner_snapshot_contract_is_deterministic_and_keeps_unknowns_explicit() 
     assert first.broker_state.status == "NOT_MEASURED"
     assert first.observer.authority == "OBSERVATIONAL_ONLY"
     assert first.data_quality.status == "UNKNOWN"
+    assert first.containment.status == "UNKNOWN"
+    assert first.containment.execution_surface_count is None
 
 
 def test_owner_get_routes_share_generation_watermark_and_are_authenticated() -> None:
