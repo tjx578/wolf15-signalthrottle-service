@@ -645,6 +645,23 @@ SERVICE_NAME = "wolf15-signalthrottle-service"
 
 ## API Endpoints
 
+### Owner Cockpit and read models
+
+Authenticated observational owner surfaces:
+
+```http
+GET /owner/cockpit
+GET /api/v1/owner/snapshot
+GET /api/v1/owner/stream-health
+GET /api/v1/owner/pairs
+GET /api/v1/owner/incidents
+```
+
+`/owner/cockpit` is server-rendered from one active read-model generation,
+uses `Cache-Control: no-store`, and exposes only allowlisted observational
+fields. Missing or invalid generations return `503`. The cockpit has no form,
+mutation, replay, broker, command, or execution surface.
+
 ### Health
 
 ```http
@@ -842,6 +859,12 @@ GET /signals/{id}
 ---
 
 ## Dashboard
+
+The current authorized owner UI consists of the legacy observational pressure
+overview plus the authenticated `/owner/cockpit` snapshot view. Cockpit stream
+status uses worst-state aggregation and preserves literal `UNKNOWN`,
+`NOT_MEASURED`, and `HOLD_*` evidence states. The historical roadmap material
+below does not activate Phase 2 or execution functionality.
 
 ## Signal State Model
 

@@ -16,6 +16,11 @@ from ..dashboard.view_models import (
     build_pressure_observation_view,
 )
 from ..ingestion.engine_log_sync import utc_day_bounds
+from ..services.owner_snapshot import (
+    OwnerSnapshotInvariantFailure,
+    OwnerSnapshotService,
+    OwnerSnapshotUnavailable,
+)
 from ..storage.repositories import SignalRepository
 
 logger = logging.getLogger(__name__)
@@ -176,6 +181,34 @@ async def _load_engine_logs_daily_context(date: str | None) -> dict[str, Any]:
         "section_error": None,
         "phase1_mode": _phase1_mode(),
     }
+
+
+@router.get("/owner/cockpit", response_class=HTMLResponse)
+async def owner_cockpit(request: Request):
+    try:
+        cockpit = await OwnerSnapshotService().build_cockpit_bundle()
+    except (OwnerSnapshotUnavailable, OwnerSnapshotInvariantFailure) as exc:
+        reason_code = (
+            "OWNER_READ_MODEL_NOT_ACTIVE"
+            if isinstance(exc, OwnerSnapshotUnavailable)
+            else "OWNER_SNAPSHOT_INVARIANT_FAILURE"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={"reason_code": reason_code},
+        ) from exc
+
+    response = templates.TemplateResponse(
+        request,
+        "owner_cockpit.html",
+        {"cockpit": cockpit},
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @router.get("/", response_class=HTMLResponse)

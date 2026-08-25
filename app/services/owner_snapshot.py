@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config import settings
 from app.contracts.owner_snapshot import (
@@ -31,6 +33,77 @@ class OwnerSnapshotUnavailable(RuntimeError):
 
 class OwnerSnapshotInvariantFailure(RuntimeError):
     pass
+
+
+class _OwnerCockpitViewModel(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class OwnerCockpitStreamAggregateV1(_OwnerCockpitViewModel):
+    status: Literal["PASS", "DEGRADED", "UNKNOWN"]
+    stream_count: int = Field(ge=0)
+    healthy_stream_count: int = Field(ge=0)
+    degraded_stream_count: int = Field(ge=0)
+    unknown_stream_count: int = Field(ge=0)
+    degraded_stream_ids: tuple[str, ...]
+    unknown_stream_ids: tuple[str, ...]
+    all_streams_healthy: bool
+    backlog_count: int = Field(ge=0)
+    sequence_gap_count: int = Field(ge=0)
+    max_cursor_lag: int | None = Field(default=None, ge=0)
+
+
+class OwnerCockpitStreamV1(_OwnerCockpitViewModel):
+    stream_id: str
+    status: Literal["PASS", "DEGRADED", "UNKNOWN"]
+    status_reasons: tuple[str, ...]
+    committed_cursor: int | None = Field(default=None, ge=0)
+    ledger_watermark: int | None = Field(default=None, ge=0)
+    cursor_lag: int | None = Field(default=None, ge=0)
+    sequence_gap_count: int = Field(ge=0)
+    backlog_count: int = Field(ge=0)
+    oldest_backlog_age_seconds: int | None = Field(default=None, ge=0)
+    latest_event_at_utc: str | None = None
+    authority: Literal["OBSERVATIONAL_ONLY"]
+    valid_for_execution: Literal[False]
+    execution_command_allowed: Literal[False]
+
+
+class OwnerCockpitPairV1(_OwnerCockpitViewModel):
+    symbol: str
+    last_pressure_direction: Literal["UNKNOWN"]
+    direction_semantics: Literal["NOT_A_TRADE_SIGNAL"]
+    observational_pressure_tier: Literal["OBSERVED_PRESSURE"]
+    episode_event_count: int = Field(ge=0)
+    last_observed_at_utc: str | None = None
+    freshness: str
+    source_authority: str
+    coverage_status: str
+    valid_for_execution: Literal[False]
+
+
+class OwnerCockpitIncidentV1(_OwnerCockpitViewModel):
+    incident_type: str
+    severity: Literal["SEV0", "SEV1", "SEV2", "INFO"]
+    count: int = Field(gt=0)
+
+
+class OwnerCockpitArtifactEvidenceV1(_OwnerCockpitViewModel):
+    artifact_name: str
+    artifact_version: str
+    artifact_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class OwnerCockpitBundleV1(_OwnerCockpitViewModel):
+    snapshot: OwnerSystemSnapshotV1
+    stream_aggregate: OwnerCockpitStreamAggregateV1
+    streams: tuple[OwnerCockpitStreamV1, ...]
+    pairs: tuple[OwnerCockpitPairV1, ...]
+    incident_items: tuple[OwnerCockpitIncidentV1, ...]
+    artifact_evidence: tuple[OwnerCockpitArtifactEvidenceV1, ...]
+    authority: Literal["OBSERVATIONAL_ONLY"]
+    valid_for_execution: Literal[False]
+    execution_command_allowed: Literal[False]
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -85,8 +158,13 @@ class OwnerSnapshotService:
         )
         return generation, artifacts, snapshot_id, as_of
 
-    async def build_snapshot(self) -> OwnerSystemSnapshotV1:
-        generation, artifacts, snapshot_id, as_of = await self._load()
+    def _build_snapshot(
+        self,
+        generation: dict[str, Any],
+        artifacts: dict[str, dict[str, Any]],
+        snapshot_id: UUID,
+        as_of: datetime,
+    ) -> OwnerSystemSnapshotV1:
         safety = artifacts["observer_safety_summary"]["content"]
         stream = artifacts["observer_stream_health"]["content"]
         incidents = artifacts["observer_incident_summary"]["content"]
@@ -180,6 +258,129 @@ class OwnerSnapshotService:
             ),
             capabilities=capabilities,
         )
+
+    @staticmethod
+    def _validate_stream_aggregate(
+        aggregate: OwnerCockpitStreamAggregateV1,
+        streams: tuple[OwnerCockpitStreamV1, ...],
+    ) -> None:
+        degraded_ids = tuple(
+            stream.stream_id for stream in streams if stream.status == "DEGRADED"
+        )
+        unknown_ids = tuple(
+            stream.stream_id for stream in streams if stream.status == "UNKNOWN"
+        )
+        if degraded_ids:
+            expected_status = "DEGRADED"
+        elif unknown_ids or not streams:
+            expected_status = "UNKNOWN"
+        else:
+            expected_status = "PASS"
+
+        cursor_lags = tuple(
+            stream.cursor_lag for stream in streams if stream.cursor_lag is not None
+        )
+        expected = {
+            "status": expected_status,
+            "stream_count": len(streams),
+            "healthy_stream_count": sum(stream.status == "PASS" for stream in streams),
+            "degraded_stream_count": len(degraded_ids),
+            "unknown_stream_count": len(unknown_ids),
+            "degraded_stream_ids": degraded_ids,
+            "unknown_stream_ids": unknown_ids,
+            "all_streams_healthy": bool(streams) and expected_status == "PASS",
+            "backlog_count": sum(stream.backlog_count for stream in streams),
+            "sequence_gap_count": sum(stream.sequence_gap_count for stream in streams),
+            "max_cursor_lag": max(cursor_lags, default=None),
+        }
+        if aggregate.model_dump() != expected:
+            raise OwnerSnapshotInvariantFailure(
+                "stream aggregate does not match per-stream worst state"
+            )
+
+    async def build_snapshot(self) -> OwnerSystemSnapshotV1:
+        loaded = await self._load()
+        return self._build_snapshot(*loaded)
+
+    async def build_cockpit_bundle(self) -> OwnerCockpitBundleV1:
+        """Build one allowlisted cockpit view from one active-generation read."""
+
+        generation, artifacts, snapshot_id, as_of = await self._load()
+        stream_content = artifacts["observer_stream_health"]["content"]
+        pair_content = artifacts["observer_pair_pressure_summary"]["content"]
+        incident_content = artifacts["observer_incident_summary"]["content"]
+        expected_watermark = generation["source_watermark_hash"]
+
+        try:
+            if any(
+                content["source_watermark"] != expected_watermark
+                for content in (stream_content, pair_content, incident_content)
+            ):
+                raise OwnerSnapshotInvariantFailure(
+                    "cockpit content watermark does not match active generation"
+                )
+
+            streams = tuple(
+                sorted(
+                    (
+                        OwnerCockpitStreamV1.model_validate(row)
+                        for row in stream_content["streams"]
+                    ),
+                    key=lambda row: row.stream_id,
+                )
+            )
+            aggregate = OwnerCockpitStreamAggregateV1.model_validate(
+                stream_content["aggregate"]
+            )
+            self._validate_stream_aggregate(aggregate, streams)
+            pairs = tuple(
+                sorted(
+                    (
+                        OwnerCockpitPairV1.model_validate(row)
+                        for row in pair_content["pairs"]
+                    ),
+                    key=lambda row: row.symbol,
+                )
+            )
+            incident_items = tuple(
+                sorted(
+                    (
+                        OwnerCockpitIncidentV1.model_validate(row)
+                        for row in incident_content["items"]
+                    ),
+                    key=lambda row: (row.severity, row.incident_type),
+                )
+            )
+            evidence = tuple(
+                OwnerCockpitArtifactEvidenceV1(
+                    artifact_name=name,
+                    artifact_version=artifact["artifact_version"],
+                    artifact_content_hash=artifact["content_hash"],
+                )
+                for name, artifact in sorted(artifacts.items())
+            )
+            return OwnerCockpitBundleV1(
+                snapshot=self._build_snapshot(
+                    generation,
+                    artifacts,
+                    snapshot_id,
+                    as_of,
+                ),
+                stream_aggregate=aggregate,
+                streams=streams,
+                pairs=pairs,
+                incident_items=incident_items,
+                artifact_evidence=evidence,
+                authority=stream_content["authority"],
+                valid_for_execution=stream_content["valid_for_execution"],
+                execution_command_allowed=stream_content["execution_command_allowed"],
+            )
+        except OwnerSnapshotInvariantFailure:
+            raise
+        except (KeyError, TypeError, ValueError, ValidationError) as exc:
+            raise OwnerSnapshotInvariantFailure(
+                "owner cockpit artifact schema mismatch"
+            ) from exc
 
     async def get_artifact(self, artifact_name: str) -> OwnerReadModelResponseV1:
         generation, artifacts, snapshot_id, as_of = await self._load()

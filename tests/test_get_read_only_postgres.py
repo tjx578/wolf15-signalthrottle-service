@@ -95,6 +95,7 @@ def test_owner_get_routes_and_replay_attempt_leave_postgres_state_unchanged(
         "/signals/engine-logs/daily?date=2026-05-01",
         "/blocks/active",
         "/blocks/history",
+        "/owner/cockpit",
         "/api/v1/owner/snapshot",
         "/api/v1/owner/stream-health",
         "/api/v1/owner/pairs",
@@ -130,6 +131,14 @@ def test_owner_get_routes_and_replay_attempt_leave_postgres_state_unchanged(
         if response.status_code != expected_statuses[path]
     ]
     readiness = responses[paths.index("/health/ready")].json()
+    cockpit = responses[paths.index("/owner/cockpit")]
+    owner_snapshot = responses[paths.index("/api/v1/owner/snapshot")].json()
+    assert str(owner_snapshot["snapshot_id"]) in cockpit.text
+    assert str(owner_snapshot["read_models"]["generation_id"]) in cockpit.text
+    assert owner_snapshot["source"]["source_watermark"] in cockpit.text
+    assert cockpit.headers["cache-control"] == "no-store"
+    assert "UNKNOWN" in cockpit.text
+    assert "No stream evidence exists at this source watermark." in cockpit.text
     assert readiness["checks"]["owner_read_models"]["status"] == "UNKNOWN"
     assert (
         readiness["checks"]["owner_read_models"]["reason_code"]
