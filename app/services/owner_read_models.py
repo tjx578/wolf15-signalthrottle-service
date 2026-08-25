@@ -21,8 +21,10 @@ ARTIFACT_VERSIONS = {
     "observer_incident_summary": "observer-incident-summary-v1",
     "observer_pair_pressure_summary": "observer-pair-pressure-summary-v1",
     "observer_safety_summary": "observer-safety-summary-v1",
-    "observer_stream_health": "observer-stream-health-v1",
+    "observer_stream_health": "observer-stream-health-v2",
 }
+
+BACKLOG_JOB_STATUSES = frozenset({"PENDING", "LEASED", "RETRY_WAIT"})
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -72,6 +74,19 @@ class OwnerReadModelSource:
         return latest["event_id"]
 
     def source_watermark_domain(self) -> dict[str, Any]:
+        ordered_events = sorted(
+            self.events,
+            key=lambda event: (
+                event["stream_id"],
+                event["stream_sequence"] is None,
+                event["stream_sequence"] if event["stream_sequence"] is not None else 0,
+                str(event["event_id"]),
+            ),
+        )
+        ordered_cursors = sorted(
+            self.cursors,
+            key=lambda cursor: (cursor["consumer_name"], cursor["stream_id"]),
+        )
         return {
             "events": [
                 {
@@ -80,7 +95,7 @@ class OwnerReadModelSource:
                     "stream_id": event["stream_id"],
                     "stream_sequence": event["stream_sequence"],
                 }
-                for event in self.events
+                for event in ordered_events
             ],
             "committed_cursors": [
                 {
@@ -93,7 +108,7 @@ class OwnerReadModelSource:
                         else None
                     ),
                 }
-                for cursor in self.cursors
+                for cursor in ordered_cursors
             ],
         }
 
@@ -198,6 +213,9 @@ class OwnerReadModelSourceRepository:
                     )
                 ).fetchone()
 
+        if rejected_row is None:
+            raise RuntimeError("owner read-model rejected-generation count unavailable")
+
         return OwnerReadModelSource(
             events=tuple(event_rows),
             cursors=tuple(cursor_rows),
@@ -210,19 +228,181 @@ class OwnerReadModelSourceRepository:
         )
 
 
+def _sequence_gaps(events: tuple[dict[str, Any], ...]) -> list[dict[str, int]]:
+    ordered = sorted(
+        {
+            int(event["stream_sequence"])
+            for event in events
+            if event["stream_sequence"] is not None
+        }
+    )
+    return [
+        {
+            "missing_from": previous + 1,
+            "missing_to": current - 1,
+            "missing_count": current - previous - 1,
+        }
+        for previous, current in zip(ordered, ordered[1:])
+        if current - previous > 1
+    ]
+
+
 def _sequence_gap_count(events: tuple[dict[str, Any], ...]) -> int:
-    streams: dict[str, list[int]] = defaultdict(list)
+    streams: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for event in events:
-        if event["stream_sequence"] is not None:
-            streams[event["stream_id"]].append(event["stream_sequence"])
-    missing = 0
-    for sequences in streams.values():
-        ordered = sorted(set(sequences))
-        missing += sum(
-            max(current - previous - 1, 0)
-            for previous, current in zip(ordered, ordered[1:])
+        streams[event["stream_id"]].append(event)
+    return sum(
+        gap["missing_count"]
+        for stream_events in streams.values()
+        for gap in _sequence_gaps(tuple(stream_events))
+    )
+
+
+def _stream_health_rows(source: OwnerReadModelSource) -> list[dict[str, Any]]:
+    events_by_stream: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    cursors_by_stream: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    jobs_by_stream: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    event_streams: dict[object, str] = {}
+
+    for event in source.events:
+        stream_id = event["stream_id"]
+        events_by_stream[stream_id].append(event)
+        event_streams[event["event_id"]] = stream_id
+    for cursor in source.cursors:
+        cursors_by_stream[cursor["stream_id"]].append(cursor)
+    for job in source.jobs:
+        stream_id = job.get("stream_id") or event_streams.get(job["event_id"])
+        if stream_id is not None:
+            jobs_by_stream[stream_id].append(job)
+
+    stream_ids = sorted(
+        set(events_by_stream) | set(cursors_by_stream) | set(jobs_by_stream)
+    )
+    rows: list[dict[str, Any]] = []
+    for stream_id in stream_ids:
+        events = tuple(events_by_stream[stream_id])
+        cursors = sorted(
+            cursors_by_stream[stream_id],
+            key=lambda cursor: cursor["consumer_name"],
         )
-    return missing
+        backlog = [
+            job
+            for job in jobs_by_stream[stream_id]
+            if job["status"] in BACKLOG_JOB_STATUSES
+        ]
+        sequences = [
+            int(event["stream_sequence"])
+            for event in events
+            if event["stream_sequence"] is not None
+        ]
+        ledger_watermark = max(sequences, default=None)
+        gaps = _sequence_gaps(events)
+        gap_count = sum(gap["missing_count"] for gap in gaps)
+        committed_values = [
+            int(cursor["committed_sequence"])
+            for cursor in cursors
+            if cursor["committed_sequence"] is not None
+        ]
+        all_cursors_committed = len(committed_values) == len(cursors)
+        committed_cursor = (
+            min(committed_values) if cursors and all_cursors_committed else None
+        )
+        committed_row = next(
+            (
+                cursor
+                for cursor in cursors
+                if cursor["committed_sequence"] == committed_cursor
+            ),
+            None,
+        )
+        cursor_lag = None
+        if ledger_watermark is not None and committed_cursor is not None:
+            cursor_lag = max(ledger_watermark - committed_cursor, 0)
+
+        reasons: list[str] = []
+        if ledger_watermark is None:
+            reasons.append("LEDGER_WATERMARK_UNKNOWN")
+        elif not cursors:
+            reasons.append("CURSOR_MISSING")
+        elif not all_cursors_committed:
+            reasons.append("CURSOR_UNINITIALIZED")
+        else:
+            if any(value < ledger_watermark for value in committed_values):
+                reasons.append("CURSOR_LAG")
+            if any(value > ledger_watermark for value in committed_values):
+                reasons.append("CURSOR_AHEAD_OF_LEDGER")
+        if gap_count:
+            reasons.append("SEQUENCE_GAP")
+        if backlog:
+            reasons.append("REDUCER_BACKLOG")
+
+        if any(reason != "LEDGER_WATERMARK_UNKNOWN" for reason in reasons):
+            status = "DEGRADED"
+        elif reasons:
+            status = "UNKNOWN"
+        else:
+            status = "PASS"
+
+        latest_event_at = max(
+            (event["occurred_at_utc"] for event in events),
+            default=None,
+        )
+        source_as_of = max(
+            (event["received_at_utc"] for event in events),
+            default=None,
+        )
+        oldest_backlog = min(
+            (job["created_at"] for job in backlog),
+            default=None,
+        )
+        oldest_backlog_age_seconds = None
+        if source_as_of is not None and oldest_backlog is not None:
+            oldest_backlog_age_seconds = max(
+                int((source_as_of - oldest_backlog).total_seconds()),
+                0,
+            )
+
+        rows.append(
+            {
+                "stream_id": stream_id,
+                "status": status,
+                "status_reasons": sorted(reasons),
+                "cursor": committed_cursor,
+                "committed_cursor": committed_cursor,
+                "committed_event_id": (
+                    str(committed_row["committed_event_id"])
+                    if committed_row is not None
+                    and committed_row["committed_event_id"] is not None
+                    else None
+                ),
+                "consumer_cursors": [
+                    {
+                        "consumer_name": cursor["consumer_name"],
+                        "committed_sequence": cursor["committed_sequence"],
+                        "committed_event_id": (
+                            str(cursor["committed_event_id"])
+                            if cursor["committed_event_id"] is not None
+                            else None
+                        ),
+                    }
+                    for cursor in cursors
+                ],
+                "ledger_watermark": ledger_watermark,
+                "latest_ledger_sequence": ledger_watermark,
+                "cursor_lag": cursor_lag,
+                "sequence_gaps": gaps,
+                "sequence_gap_count": gap_count,
+                "backlog_count": len(backlog),
+                "oldest_pending_job_at_utc": _iso(oldest_backlog),
+                "oldest_backlog_age_seconds": oldest_backlog_age_seconds,
+                "latest_event_at_utc": _iso(latest_event_at),
+                "source_as_of_utc": _iso(source_as_of),
+                "authority": "OBSERVATIONAL_ONLY",
+                "valid_for_execution": False,
+                "execution_command_allowed": False,
+            }
+        )
+    return rows
 
 
 def reduce_observer_safety_summary(
@@ -257,11 +437,8 @@ def reduce_observer_safety_summary(
 def reduce_observer_stream_health(
     source: OwnerReadModelSource,
 ) -> dict[str, Any]:
-    backlog = [
-        job
-        for job in source.jobs
-        if job["status"] in {"PENDING", "LEASED", "RETRY_WAIT"}
-    ]
+    streams = _stream_health_rows(source)
+    backlog = [job for job in source.jobs if job["status"] in BACKLOG_JOB_STATUSES]
     latest_event_at = max(
         (event["occurred_at_utc"] for event in source.events),
         default=None,
@@ -291,27 +468,59 @@ def reduce_observer_stream_health(
         if "HASH_CONFLICT" in quarantine["reason_code"]
         or "HASH_CONFLICT" in quarantine["conflict_type"]
     )
-    committed = max(
-        (
-            cursor
-            for cursor in source.cursors
-            if cursor["committed_sequence"] is not None
+    degraded_stream_ids = [
+        stream["stream_id"] for stream in streams if stream["status"] == "DEGRADED"
+    ]
+    unknown_stream_ids = [
+        stream["stream_id"] for stream in streams if stream["status"] == "UNKNOWN"
+    ]
+    if degraded_stream_ids:
+        aggregate_status = "DEGRADED"
+    elif unknown_stream_ids or not streams:
+        aggregate_status = "UNKNOWN"
+    else:
+        aggregate_status = "PASS"
+    aggregate = {
+        "status": aggregate_status,
+        "stream_count": len(streams),
+        "healthy_stream_count": sum(stream["status"] == "PASS" for stream in streams),
+        "degraded_stream_count": len(degraded_stream_ids),
+        "unknown_stream_count": len(unknown_stream_ids),
+        "degraded_stream_ids": degraded_stream_ids,
+        "unknown_stream_ids": unknown_stream_ids,
+        "all_streams_healthy": bool(streams) and aggregate_status == "PASS",
+        "backlog_count": sum(stream["backlog_count"] for stream in streams),
+        "sequence_gap_count": sum(stream["sequence_gap_count"] for stream in streams),
+        "max_cursor_lag": max(
+            (
+                stream["cursor_lag"]
+                for stream in streams
+                if stream["cursor_lag"] is not None
+            ),
+            default=None,
         ),
-        key=lambda cursor: (
-            cursor["committed_sequence"],
-            cursor["consumer_name"],
-            cursor["stream_id"],
-        ),
-        default=None,
-    )
+    }
+    single_stream = streams[0] if len(streams) == 1 else None
     return {
-        "committed_cursor": committed["committed_sequence"] if committed else None,
-        "committed_event_id": (
-            str(committed["committed_event_id"])
-            if committed and committed["committed_event_id"] is not None
-            else None
+        "status": aggregate_status,
+        "aggregate": aggregate,
+        "streams": streams,
+        "committed_cursor": (
+            single_stream["committed_cursor"] if single_stream else None
         ),
-        "latest_ledger_sequence": source.source_end_sequence,
+        "committed_event_id": (
+            single_stream["committed_event_id"] if single_stream else None
+        ),
+        "latest_ledger_sequence": (
+            single_stream["latest_ledger_sequence"] if single_stream else None
+        ),
+        "scalar_sequence_scope": (
+            "SINGLE_STREAM"
+            if single_stream
+            else "NO_STREAMS"
+            if not streams
+            else "NOT_COMPARABLE_ACROSS_STREAMS"
+        ),
         "backlog_count": len(backlog),
         "sequence_gap_count": _sequence_gap_count(source.events),
         "hash_conflict_count": hash_conflicts,
@@ -321,6 +530,9 @@ def reduce_observer_stream_health(
         "latest_event_at_utc": _iso(latest_event_at),
         "source_as_of_utc": _iso(source_as_of),
         "source_watermark": source.source_watermark_hash,
+        "authority": "OBSERVATIONAL_ONLY",
+        "valid_for_execution": False,
+        "execution_command_allowed": False,
     }
 
 
@@ -387,11 +599,7 @@ def reduce_observer_incident_summary(
         for quarantine in open_quarantines
         if quarantine["reason_code"] == "REDUCER_INVARIANT_FAILURE"
     )
-    backlog = sum(
-        1
-        for job in source.jobs
-        if job["status"] in {"PENDING", "LEASED", "RETRY_WAIT"}
-    )
+    backlog = sum(1 for job in source.jobs if job["status"] in BACKLOG_JOB_STATUSES)
     definitions = (
         ("SEQUENCE_GAP", "SEV1", gaps),
         ("PAYLOAD_HASH_CONFLICT", "SEV1", hash_conflicts),
@@ -478,7 +686,9 @@ class OwnerReadModelRebuildService:
         source = await self._sources.capture()
         contents = self._artifact_builder(source)
         if set(contents) != set(ARTIFACT_VERSIONS):
-            raise ValueError("owner rebuild must produce exactly four versioned artifacts")
+            raise ValueError(
+                "owner rebuild must produce exactly four versioned artifacts"
+            )
 
         artifacts = tuple(
             ReadModelArtifact(

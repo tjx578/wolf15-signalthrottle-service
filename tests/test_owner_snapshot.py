@@ -73,7 +73,7 @@ class _FakeGenerations:
 
 def _service(bundle=None) -> OwnerSnapshotService:
     service = OwnerSnapshotService()
-    service._generations = _FakeGenerations(bundle)
+    setattr(service, "_generations", _FakeGenerations(bundle))
     return service
 
 
@@ -84,13 +84,12 @@ def test_owner_snapshot_contract_is_deterministic_and_keeps_unknowns_explicit() 
 
     assert first.snapshot_id == second.snapshot_id
     assert first.snapshot_content_hash == second.snapshot_content_hash
-    assert first.source.source_watermark == _active_bundle()[0][
-        "source_watermark_hash"
-    ]
+    assert first.source.source_watermark == _active_bundle()[0]["source_watermark_hash"]
     assert first.canonical_feed.status == "HOLD_UPSTREAM_TYPED_EXPORT"
     assert first.canonical_feed.freshness == "UNKNOWN"
     assert first.broker_state.status == "NOT_MEASURED"
     assert first.observer.authority == "OBSERVATIONAL_ONLY"
+    assert first.data_quality.status == "UNKNOWN"
 
 
 def test_owner_get_routes_share_generation_watermark_and_are_authenticated() -> None:
@@ -119,7 +118,9 @@ def test_owner_get_routes_share_generation_watermark_and_are_authenticated() -> 
     }
 
 
-def test_owner_routes_fail_closed_without_active_generation_and_expose_no_mutation() -> None:
+def test_owner_routes_fail_closed_without_active_generation_and_expose_no_mutation() -> (
+    None
+):
     app = create_app()
     app.dependency_overrides[get_owner_snapshot_service] = lambda: _service(None)
     client = TestClient(app)
@@ -127,9 +128,10 @@ def test_owner_routes_fail_closed_without_active_generation_and_expose_no_mutati
     response = client.get("/api/v1/owner/snapshot", auth=("owner", "secret"))
     assert response.status_code == 503
     assert response.json()["detail"]["reason_code"] == "OWNER_READ_MODEL_NOT_ACTIVE"
-    assert client.post(
-        "/api/v1/owner/snapshot", auth=("owner", "secret")
-    ).status_code == 405
+    assert (
+        client.post("/api/v1/owner/snapshot", auth=("owner", "secret")).status_code
+        == 405
+    )
     for path in (
         "/api/v1/owner/replay",
         "/api/v1/owner/rebuild",

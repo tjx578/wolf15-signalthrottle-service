@@ -106,7 +106,13 @@ class OwnerSnapshotService:
             int(stream["quarantine_count"]),
             int(stream["backlog_count"]),
         )
-        quality_status = "DEGRADED" if any(quality_values) else "PASS"
+        stream_status = stream.get("aggregate", {}).get("status", stream.get("status"))
+        if any(quality_values) or stream_status == "DEGRADED":
+            quality_status = "DEGRADED"
+        elif stream_status in {"PASS", "UNKNOWN"}:
+            quality_status = stream_status
+        else:
+            quality_status = "UNKNOWN"
         capabilities = OwnerCapabilitiesV1()
         content_hash_domain = {
             "source_watermark": generation["source_watermark_hash"],
@@ -170,10 +176,7 @@ class OwnerSnapshotService:
             canonical_feed=OwnerCanonicalFeedStateV1(),
             broker_state=OwnerBrokerStateV1(),
             incidents=OwnerIncidentCountsV1(
-                **{
-                    key: int(incidents[key])
-                    for key in ("sev0", "sev1", "sev2", "info")
-                }
+                **{key: int(incidents[key]) for key in ("sev0", "sev1", "sev2", "info")}
             ),
             capabilities=capabilities,
         )
