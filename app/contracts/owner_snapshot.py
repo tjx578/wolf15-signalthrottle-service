@@ -30,9 +30,9 @@ class OwnerReadModelStateV1(BaseModel):
 
 class OwnerContainmentStateV1(BaseModel):
     status: Literal["PASS", "FAIL", "UNKNOWN"]
-    phase2_surface_count: int = Field(ge=0)
-    execution_surface_count: int = Field(ge=0)
-    forbidden_artifact_count: int = Field(ge=0)
+    phase2_surface_count: int | None = Field(default=None, ge=0)
+    execution_surface_count: int | None = Field(default=None, ge=0)
+    forbidden_artifact_count: int | None = Field(default=None, ge=0)
 
 
 class OwnerDataQualityStateV1(BaseModel):
@@ -67,9 +67,7 @@ class OwnerCapabilitiesV1(BaseModel):
     canonical_reconciliation: Literal["HOLD_UPSTREAM_TYPED_EXPORT"] = (
         "HOLD_UPSTREAM_TYPED_EXPORT"
     )
-    why_no_trade: Literal["HOLD_UPSTREAM_TYPED_EXPORT"] = (
-        "HOLD_UPSTREAM_TYPED_EXPORT"
-    )
+    why_no_trade: Literal["HOLD_UPSTREAM_TYPED_EXPORT"] = "HOLD_UPSTREAM_TYPED_EXPORT"
 
 
 class OwnerSystemSnapshotV1(BaseModel):

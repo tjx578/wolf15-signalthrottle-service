@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from typing import LiteralString, cast
 
 import psycopg
 import pytest
@@ -20,7 +21,10 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
 
 def _bootstrap_schema(database_url: str) -> None:
-    schema_sql = Path("app/storage/schema.sql").read_text(encoding="utf-8")
+    schema_sql = cast(
+        LiteralString,
+        Path("app/storage/schema.sql").read_text(encoding="utf-8"),
+    )
     with psycopg.connect(database_url, autocommit=True) as conn:
         conn.execute(schema_sql)
 
@@ -49,7 +53,9 @@ def _schema_checksum(database_url: str, schema_name: str) -> tuple:
                 ) AS rows
                 """
             ).format(sql.Identifier(schema_name), sql.Identifier(table_name))
-            count, digest = conn.execute(query).fetchone()
+            row = conn.execute(query).fetchone()
+            assert row is not None
+            count, digest = row
             checksum.append((table_name, count, digest))
     return tuple(checksum)
 
@@ -58,7 +64,9 @@ def _schema_checksum(database_url: str, schema_name: str) -> tuple:
     not TEST_DATABASE_URL,
     reason="OPTIONAL_EXTERNAL_INTEGRATION: TEST_DATABASE_URL is not configured",
 )
-def test_owner_get_routes_and_replay_attempt_leave_postgres_state_unchanged(monkeypatch) -> None:
+def test_owner_get_routes_and_replay_attempt_leave_postgres_state_unchanged(
+    monkeypatch,
+) -> None:
     assert TEST_DATABASE_URL is not None
     _bootstrap_schema(TEST_DATABASE_URL)
     monkeypatch.setattr(settings, "database_url", TEST_DATABASE_URL)
@@ -111,10 +119,21 @@ def test_owner_get_routes_and_replay_attempt_leave_postgres_state_unchanged(monk
             _schema_checksum(TEST_DATABASE_URL, settings.db_schema),
             _schema_checksum(TEST_DATABASE_URL, "observer_plane"),
         )
-    assert all(response.status_code == 200 for response in responses), [
+    expected_statuses = {path: 200 for path in paths}
+    expected_statuses["/health/ready"] = 503
+    assert all(
+        response.status_code == expected_statuses[path]
+        for path, response in zip(paths, responses, strict=True)
+    ), [
         (path, response.status_code, response.text[:200])
         for path, response in zip(paths, responses, strict=True)
-        if response.status_code != 200
+        if response.status_code != expected_statuses[path]
     ]
+    readiness = responses[paths.index("/health/ready")].json()
+    assert readiness["checks"]["owner_read_models"]["status"] == "UNKNOWN"
+    assert (
+        readiness["checks"]["owner_read_models"]["reason_code"]
+        == "CONTAINMENT_EVIDENCE_NOT_MEASURED"
+    )
     assert replay_attempt.status_code == 404
     assert after == before

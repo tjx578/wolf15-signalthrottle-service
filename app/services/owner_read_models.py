@@ -18,10 +18,10 @@ from app.storage.postgres import get_connection
 
 
 ARTIFACT_VERSIONS = {
-    "observer_incident_summary": "observer-incident-summary-v1",
-    "observer_pair_pressure_summary": "observer-pair-pressure-summary-v1",
-    "observer_safety_summary": "observer-safety-summary-v1",
-    "observer_stream_health": "observer-stream-health-v2",
+    "observer_incident_summary": "observer-incident-summary-v2",
+    "observer_pair_pressure_summary": "observer-pair-pressure-summary-v2",
+    "observer_safety_summary": "observer-safety-summary-v2",
+    "observer_stream_health": "observer-stream-health-v3",
 }
 
 BACKLOG_JOB_STATUSES = frozenset({"PENDING", "LEASED", "RETRY_WAIT"})
@@ -87,6 +87,14 @@ class OwnerReadModelSource:
             self.cursors,
             key=lambda cursor: (cursor["consumer_name"], cursor["stream_id"]),
         )
+        ordered_jobs = sorted(
+            self.jobs,
+            key=lambda job: (job["created_at"], str(job["reducer_job_id"])),
+        )
+        ordered_quarantines = sorted(
+            self.quarantines,
+            key=lambda row: (row["detected_at"], str(row["quarantine_id"])),
+        )
         return {
             "events": [
                 {
@@ -94,6 +102,11 @@ class OwnerReadModelSource:
                     "payload_hash": event["payload_hash"],
                     "stream_id": event["stream_id"],
                     "stream_sequence": event["stream_sequence"],
+                    "event_type": event["event_type"],
+                    "source_authority": event["source_authority"],
+                    "source_commit_sha": event["source_commit_sha"],
+                    "occurred_at_utc": _iso(event["occurred_at_utc"]),
+                    "received_at_utc": _iso(event["received_at_utc"]),
                 }
                 for event in ordered_events
             ],
@@ -107,9 +120,33 @@ class OwnerReadModelSource:
                         if cursor["committed_event_id"] is not None
                         else None
                     ),
+                    "committed_payload_hash": cursor["committed_payload_hash"],
                 }
                 for cursor in ordered_cursors
             ],
+            "reducer_jobs": [
+                {
+                    "reducer_job_id": str(job["reducer_job_id"]),
+                    "event_id": str(job["event_id"]),
+                    "status": job["status"],
+                    "created_at": _iso(job["created_at"]),
+                    "updated_at": _iso(job["updated_at"]),
+                    "last_error_code": job["last_error_code"],
+                }
+                for job in ordered_jobs
+            ],
+            "quarantines": [
+                {
+                    "quarantine_id": str(row["quarantine_id"]),
+                    "event_id": str(row["event_id"]),
+                    "conflict_type": row["conflict_type"],
+                    "reason_code": row["reason_code"],
+                    "detected_at": _iso(row["detected_at"]),
+                    "resolved_at": _iso(row["resolved_at"]),
+                }
+                for row in ordered_quarantines
+            ],
+            "rejected_generation_count": self.rejected_generations,
         }
 
     @property
@@ -421,14 +458,12 @@ def reduce_observer_safety_summary(
     return {
         "mode": "OBSERVE_ONLY",
         "authority": "OBSERVATIONAL_ONLY",
-        "status": "PASS",
-        "phase2_surface_count": 0,
-        "forbidden_surface_count": 0,
-        "forbidden_artifact_count": 0,
-        "execution_surface_count": 0,
-        "last_successful_containment_verification": _iso(
-            source.latest_containment_verification
-        ),
+        "status": "UNKNOWN",
+        "phase2_surface_count": None,
+        "forbidden_surface_count": None,
+        "forbidden_artifact_count": None,
+        "execution_surface_count": None,
+        "last_successful_containment_verification": None,
         "observer_commit": observer_commit,
         "schema_revision": OWNER_READ_MODEL_REVISION,
     }

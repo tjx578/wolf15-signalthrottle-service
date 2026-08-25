@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
 
@@ -8,6 +10,8 @@ class Settings(BaseSettings):
     app_env: str = "production"
     service_name: str = "wolf15-signalthrottle-service"
     observer_commit_sha: str | None = None
+    observer_pipeline_enabled: bool = False
+    observer_pipeline_poll_seconds: float = 1.0
 
     database_url: str = ""
     db_schema: str = "signalthrottle"
@@ -84,6 +88,17 @@ class Settings(BaseSettings):
             violations.append(
                 "DATABASE_POOL_RECONNECT_TIMEOUT_SECONDS must be positive"
             )
+        if self.observer_pipeline_poll_seconds <= 0:
+            violations.append("OBSERVER_PIPELINE_POLL_SECONDS must be positive")
+        if self.observer_commit_sha is not None:
+            if not re.fullmatch(r"[0-9a-f]{40}", self.observer_commit_sha):
+                violations.append(
+                    "OBSERVER_COMMIT_SHA must be a full lowercase Git SHA"
+                )
+        if self.observer_pipeline_enabled and not self.observer_commit_sha:
+            violations.append(
+                "OBSERVER_COMMIT_SHA is required when OBSERVER_PIPELINE_ENABLED=true"
+            )
         if not self.phase1_observe_only:
             violations.append("PHASE1_OBSERVE_ONLY must be true")
         if self.observer_mode.strip().lower() != "observe_only":
@@ -109,9 +124,7 @@ class Settings(BaseSettings):
             violations.append("FINNHUB_API_KEY must not be configured")
 
         if violations:
-            raise ValueError(
-                "Observer containment violation: " + "; ".join(violations)
-            )
+            raise ValueError("Observer containment violation: " + "; ".join(violations))
 
     def owner_auth_configured(self) -> bool:
         return bool(

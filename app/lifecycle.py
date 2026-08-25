@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from app.detector.finalizer import SignalFinalizer
 from app.ingestion.engine_log_sync import EngineLogSync, set_last_sync_result
 from app.logging_config import setup_logging
+from app.services.observer_pipeline import observer_pipeline_loop
 from app.storage.postgres import close_db, init_db
 from app.storage.migrations import run_migrations
 from app.config import settings
@@ -66,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     stop_event = asyncio.Event()
     finalizer_task: asyncio.Task[None] | None = None
     engine_log_sync_task: asyncio.Task[None] | None = None
+    observer_pipeline_task: asyncio.Task[None] | None = None
 
     try:
         schema_error: Exception | None = None
@@ -92,11 +94,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finalizer_task = asyncio.create_task(finalizer_loop(stop_event))
     if settings.engine_log_sync_enabled:
         engine_log_sync_task = asyncio.create_task(engine_log_sync_loop(stop_event))
+    if settings.observer_pipeline_enabled:
+        observer_pipeline_task = asyncio.create_task(observer_pipeline_loop(stop_event))
 
     yield
 
     stop_event.set()
-    for task in (finalizer_task, engine_log_sync_task):
+    for task in (finalizer_task, engine_log_sync_task, observer_pipeline_task):
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):

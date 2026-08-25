@@ -8,13 +8,20 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from ..config import settings
+from ..contracts.observer_telemetry import TelemetryIntakeStatus
 from ..models.log_event import LogEvent
 from ..parser.signalthrottle_parser import parse_signalthrottle
 from ..parser.timestamp_mapper import to_chart_time, to_wita
+from ..services.legacy_telemetry_adapter import adapt_legacy_webhook_event
+from ..services.telemetry_intake import TelemetryIntakeService
 from ..storage.repositories import SignalRepository
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def get_telemetry_intake_service() -> TelemetryIntakeService:
+    return TelemetryIntakeService()
 
 
 class SignalThrottleWebhookPayload(BaseModel):
@@ -42,7 +49,9 @@ async def receive_signal_throttle(
     x_wolf15_secret: str | None = Header(default=None),
 ):
     if not settings.webhook_auth_configured():
-        raise HTTPException(status_code=503, detail="webhook authentication is not configured")
+        raise HTTPException(
+            status_code=503, detail="webhook authentication is not configured"
+        )
     if x_wolf15_secret is None or not secrets.compare_digest(
         x_wolf15_secret,
         settings.webhook_secret or "",
@@ -59,7 +68,9 @@ async def receive_signal_throttle(
     symbol = payload.symbol or (parsed.symbol if parsed else None)
 
     if not symbol:
-        raise HTTPException(status_code=400, detail="symbol not found in payload or message")
+        raise HTTPException(
+            status_code=400, detail="symbol not found in payload or message"
+        )
 
     repo = SignalRepository()
     event = LogEvent(
@@ -82,6 +93,34 @@ async def receive_signal_throttle(
         meta={**payload.model_dump(mode="json"), "source_path": "webhook"},
     )
 
+    block = None
+    if not result.get("duplicate"):
+        block = await repo.upsert_live_block_from_event(
+            event,
+            max_event_gap_seconds=settings.max_event_gap_seconds,
+            chart_offset_hours=settings.chart_time_offset_hours,
+        )
+
+    if settings.observer_pipeline_enabled:
+        observer_event = adapt_legacy_webhook_event(
+            legacy_event_id=int(result["id"]),
+            symbol=symbol,
+            occurred_at_utc=ts,
+            payload=payload.model_dump(mode="json"),
+        )
+        intake = await get_telemetry_intake_service().ingest(observer_event)
+        if intake.status not in {
+            TelemetryIntakeStatus.ACCEPTED,
+            TelemetryIntakeStatus.IDEMPOTENT_DUPLICATE,
+        }:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason_code": "OBSERVER_INTAKE_REJECTED",
+                    "intake_status": intake.status.value,
+                },
+            )
+
     if result.get("duplicate"):
         return {
             "status": "duplicate_ignored",
@@ -89,11 +128,7 @@ async def receive_signal_throttle(
             "timestamp_utc": ts.isoformat(),
         }
 
-    block = await repo.upsert_live_block_from_event(
-        event,
-        max_event_gap_seconds=settings.max_event_gap_seconds,
-        chart_offset_hours=settings.chart_time_offset_hours,
-    )
+    assert block is not None
 
     logger.info("Webhook received: %s @ %s", symbol, ts.isoformat())
 

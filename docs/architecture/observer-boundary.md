@@ -36,6 +36,14 @@ owner. It is not a strategy or execution service.
   configuration denies owner routes.
 - `WEBHOOK_SECRET` is required and separate from owner credentials; an absent
   secret denies ingest.
+- The PR-03 legacy observer pipeline is default-off. Enabling it requires a
+  full `OBSERVER_COMMIT_SHA`, preserves `LEGACY_OBSERVATIONAL` authority, and
+  may only write the observer ledger, reducer jobs/outputs, and atomically
+  promoted owner read-model generations.
+- A schema migration timestamp is not containment evidence. Until runtime,
+  credential, database-grant, egress, and emitted-object invariants are
+  measured, owner containment status remains `UNKNOWN` and readiness remains
+  fail-closed.
 - GET and HEAD handlers do not rebuild or mutate read models.
 - No market, outcome, trade-plan, debug-mutation, EA, broker, risk, command,
   replay-mutation, or execution route is registered.

@@ -212,6 +212,71 @@ def test_multi_stream_health_is_deterministic_and_cannot_hide_degradation() -> N
     )
 
 
+def test_containment_is_unknown_without_runtime_verification() -> None:
+    safety = build_owner_artifact_contents(_source())["observer_safety_summary"]
+
+    assert safety["status"] == "UNKNOWN"
+    assert safety["phase2_surface_count"] is None
+    assert safety["execution_surface_count"] is None
+    assert safety["forbidden_artifact_count"] is None
+    assert safety["last_successful_containment_verification"] is None
+
+
+def test_source_watermark_covers_job_and_quarantine_state() -> None:
+    source = _source()
+    second_job = dict(
+        source.jobs[0],
+        reducer_job_id=UUID("10000000-0000-0000-0000-000000000002"),
+        event_id=UUID("00000000-0000-0000-0000-000000000001"),
+        created_at=datetime(2026, 8, 22, 8, 0, 15, tzinfo=UTC),
+        updated_at=datetime(2026, 8, 22, 8, 0, 15, tzinfo=UTC),
+    )
+    quarantines = (
+        {
+            "quarantine_id": UUID("30000000-0000-0000-0000-000000000001"),
+            "event_id": UUID("00000000-0000-0000-0000-000000000001"),
+            "conflict_type": "PAYLOAD_HASH_CONFLICT",
+            "reason_code": "PAYLOAD_HASH_CONFLICT",
+            "detected_at": datetime(2026, 8, 22, 8, 0, 20, tzinfo=UTC),
+            "resolved_at": None,
+        },
+        {
+            "quarantine_id": UUID("30000000-0000-0000-0000-000000000002"),
+            "event_id": UUID("00000000-0000-0000-0000-000000000003"),
+            "conflict_type": "SEQUENCE_CONFLICT",
+            "reason_code": "SEQUENCE_CONFLICT",
+            "detected_at": datetime(2026, 8, 22, 8, 0, 10, tzinfo=UTC),
+            "resolved_at": None,
+        },
+    )
+    ordered = replace(
+        source,
+        jobs=(*source.jobs, second_job),
+        quarantines=quarantines,
+    )
+    reordered = replace(
+        ordered,
+        jobs=tuple(reversed(ordered.jobs)),
+        quarantines=tuple(reversed(ordered.quarantines)),
+    )
+
+    assert reordered.source_watermark_hash == ordered.source_watermark_hash
+
+    changed_job = dict(ordered.jobs[0], status="DONE")
+    changed = replace(ordered, jobs=(changed_job, *ordered.jobs[1:]))
+    assert changed.source_watermark_hash != ordered.source_watermark_hash
+
+    changed_quarantine = dict(
+        ordered.quarantines[0],
+        resolved_at=datetime(2026, 8, 22, 8, 2, tzinfo=UTC),
+    )
+    changed = replace(
+        ordered,
+        quarantines=(changed_quarantine, *ordered.quarantines[1:]),
+    )
+    assert changed.source_watermark_hash != ordered.source_watermark_hash
+
+
 def test_owner_generation_schema_enforces_atomic_active_generation() -> None:
     assert OWNER_READ_MODEL_REVISION in OWNER_READ_MODEL_UP_SQL
     assert OWNER_READ_MODEL_NAME in OWNER_READ_MODEL_UP_SQL
