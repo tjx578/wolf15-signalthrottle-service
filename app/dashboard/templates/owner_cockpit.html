@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+
+{% macro observed(value) -%}
+  {%- if value is none -%}UNKNOWN{%- else -%}{{ value }}{%- endif -%}
+{%- endmacro %}
+
+{% block content %}
+<section class="panel" aria-labelledby="owner-cockpit-title">
+  <h2 id="owner-cockpit-title">Owner Cockpit · Observational Evidence</h2>
+  <p class="section-status">
+    AUTHORITY: {{ cockpit.authority }} · valid_for_execution={{ cockpit.valid_for_execution | string | lower }} ·
+    execution_command_allowed={{ cockpit.execution_command_allowed | string | lower }}
+  </p>
+  <p>
+    This page is an immutable observer view. It has no strategy, risk, broker,
+    command, replay, or execution authority.
+  </p>
+</section>
+
+<section class="panel" aria-labelledby="snapshot-identity-title">
+  <h2 id="snapshot-identity-title">Snapshot Identity</h2>
+  <div class="detail-grid">
+    <div class="detail-item"><span class="label">Snapshot ID</span><strong>{{ cockpit.snapshot.snapshot_id }}</strong></div>
+    <div class="detail-item"><span class="label">Generation</span><strong>{{ cockpit.snapshot.read_models.generation_id }}</strong></div>
+    <div class="detail-item"><span class="label">As of UTC</span><strong>{{ cockpit.snapshot.as_of_utc }}</strong></div>
+    <div class="detail-item"><span class="label">Observer commit</span><strong>{{ cockpit.snapshot.observer.commit_sha }}</strong></div>
+    <div class="detail-item"><span class="label">Source watermark</span><strong>{{ cockpit.snapshot.source.source_watermark }}</strong></div>
+    <div class="detail-item"><span class="label">Deployment</span><strong>{{ cockpit.snapshot.observer.deployment_environment }}</strong></div>
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="status-title">
+  <h2 id="status-title">Worst-State Status</h2>
+  <div class="grid">
+    <div class="card"><span class="label">Stream aggregate</span><strong>{{ cockpit.stream_aggregate.status }}</strong></div>
+    <div class="card"><span class="label">Containment</span><strong>{{ cockpit.snapshot.containment.status }}</strong></div>
+    <div class="card"><span class="label">Data quality</span><strong>{{ cockpit.snapshot.data_quality.status }}</strong></div>
+    <div class="card"><span class="label">Canonical feed</span><strong>{{ cockpit.snapshot.canonical_feed.status }}</strong></div>
+    <div class="card"><span class="label">Broker state</span><strong>{{ cockpit.snapshot.broker_state.status }}</strong></div>
+  </div>
+  <div class="detail-grid">
+    <div class="detail-item"><span class="label">Streams</span><strong>{{ cockpit.stream_aggregate.stream_count }}</strong></div>
+    <div class="detail-item"><span class="label">Degraded</span><strong>{{ cockpit.stream_aggregate.degraded_stream_count }}</strong></div>
+    <div class="detail-item"><span class="label">Unknown</span><strong>{{ cockpit.stream_aggregate.unknown_stream_count }}</strong></div>
+    <div class="detail-item"><span class="label">Sequence gaps</span><strong>{{ cockpit.stream_aggregate.sequence_gap_count }}</strong></div>
+    <div class="detail-item"><span class="label">Backlog</span><strong>{{ cockpit.stream_aggregate.backlog_count }}</strong></div>
+    <div class="detail-item"><span class="label">Max cursor lag</span><strong>{{ observed(cockpit.stream_aggregate.max_cursor_lag) }}</strong></div>
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="streams-title">
+  <h2 id="streams-title">Per-Stream Telemetry</h2>
+  {% if cockpit.streams %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Stream</th>
+          <th>Status</th>
+          <th>Cursor</th>
+          <th>Ledger watermark</th>
+          <th>Cursor lag</th>
+          <th>Sequence gaps</th>
+          <th>Backlog</th>
+          <th>Reasons</th>
+          <th>Authority</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for stream in cockpit.streams %}
+        <tr>
+          <td class="symbol">{{ stream.stream_id }}</td>
+          <td>{{ stream.status }}</td>
+          <td>{{ observed(stream.committed_cursor) }}</td>
+          <td>{{ observed(stream.ledger_watermark) }}</td>
+          <td>{{ observed(stream.cursor_lag) }}</td>
+          <td>{{ stream.sequence_gap_count }}</td>
+          <td>{{ stream.backlog_count }}</td>
+          <td>{% if stream.status_reasons %}{{ stream.status_reasons | join(", ") }}{% else %}NONE{% endif %}</td>
+          <td>{{ stream.authority }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">UNKNOWN · No stream evidence exists at this source watermark.</p>
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="pairs-title">
+  <h2 id="pairs-title">Observational Pair Summaries</h2>
+  {% if cockpit.pairs %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Pair</th>
+          <th>Direction</th>
+          <th>Semantics</th>
+          <th>Events</th>
+          <th>Source authority</th>
+          <th>Coverage</th>
+          <th>Last observed</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for pair in cockpit.pairs %}
+        <tr>
+          <td class="symbol">{{ pair.symbol }}</td>
+          <td>{{ pair.last_pressure_direction }}</td>
+          <td>{{ pair.direction_semantics }}</td>
+          <td>{{ pair.episode_event_count }}</td>
+          <td>{{ pair.source_authority }}</td>
+          <td>{{ pair.coverage_status }}</td>
+          <td>{{ observed(pair.last_observed_at_utc) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">UNKNOWN · No observational pair evidence exists at this source watermark.</p>
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="incidents-title">
+  <h2 id="incidents-title">Incidents</h2>
+  <div class="detail-grid">
+    <div class="detail-item"><span class="label">SEV0</span><strong>{{ cockpit.snapshot.incidents.sev0 }}</strong></div>
+    <div class="detail-item"><span class="label">SEV1</span><strong>{{ cockpit.snapshot.incidents.sev1 }}</strong></div>
+    <div class="detail-item"><span class="label">SEV2</span><strong>{{ cockpit.snapshot.incidents.sev2 }}</strong></div>
+    <div class="detail-item"><span class="label">Info</span><strong>{{ cockpit.snapshot.incidents.info }}</strong></div>
+  </div>
+  {% if cockpit.incident_items %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Severity</th><th>Incident type</th><th>Count</th></tr></thead>
+      <tbody>
+      {% for incident in cockpit.incident_items %}
+        <tr><td>{{ incident.severity }}</td><td>{{ incident.incident_type }}</td><td>{{ incident.count }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">No open observer incidents at this source watermark.</p>
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="capabilities-title">
+  <h2 id="capabilities-title">Capability Holds</h2>
+  <div class="detail-grid">
+    <div class="detail-item"><span class="label">Replay</span><strong>{{ cockpit.snapshot.capabilities.replay }}</strong></div>
+    <div class="detail-item"><span class="label">Canonical reconciliation</span><strong>{{ cockpit.snapshot.capabilities.canonical_reconciliation }}</strong></div>
+    <div class="detail-item"><span class="label">Why no trade</span><strong>{{ cockpit.snapshot.capabilities.why_no_trade }}</strong></div>
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="evidence-title">
+  <h2 id="evidence-title">Immutable Artifact Evidence</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Artifact</th><th>Version</th><th>Content hash</th></tr></thead>
+      <tbody>
+      {% for artifact in cockpit.artifact_evidence %}
+        <tr>
+          <td>{{ artifact.artifact_name }}</td>
+          <td>{{ artifact.artifact_version }}</td>
+          <td>{{ artifact.artifact_content_hash }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

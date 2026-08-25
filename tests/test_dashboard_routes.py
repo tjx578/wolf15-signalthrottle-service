@@ -446,6 +446,7 @@ def test_dashboard_watchlist_renders_pending_pressure_without_trade_plan(monkeyp
     assert 'data-auto-refresh-seconds="30"' not in response.text
     assert 'Dashboard</span>' in response.text
     assert 'Engine Logs</span>' in response.text
+    assert 'href="/owner/cockpit">Owner Cockpit</a>' in response.text
     assert 'Outcomes</span>' not in response.text
     assert 'Debug</span>' not in response.text
     assert '/debug/' not in response.text

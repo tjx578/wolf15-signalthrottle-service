@@ -1,12 +1,12 @@
 ---
 document_id: WOLF15-SIGNALTHROTTLE-OWNER-COCKPIT-SPEC-V1
-document_status: PROPOSED_IMPLEMENTATION_SPEC
+document_status: APPROVED_IMPLEMENTATION_CONTRACT
 deployment_environment: PRODUCTION
 observer_mode: OBSERVE_ONLY
 observer_authority: OBSERVATIONAL_ONLY
 strategy_authority: NONE
 execution_authority: NONE
-baseline_repo_commit: 610d6ebcf548c44488ddeecd33671a7315357ab8
+baseline_repo_commit: fe9c1456d3b9481cbc00f08cf22415b7a22879bd
 supersedes: null
 depends_on:
   - Wolf15 Observer Architecture
@@ -184,3 +184,24 @@ such, and must use `UNKNOWN` rather than inventing canonical facts.
 5. Consistent OwnerSystemSnapshot and materialized read models.
 6. Cockpit views, incidents, evidence, and deployment intelligence.
 7. Durable isolated replay after its PR-02 safety contract is satisfied.
+
+## PR-04 owner cockpit implementation contract
+
+PR-04 implements the first server-rendered cockpit view at authenticated
+`GET /owner/cockpit`. One page render is built from one public internal
+`build_cockpit_bundle()` call and one atomically loaded active read-model
+generation. The presentation model explicitly allowlists snapshot identity,
+worst-state stream health, per-stream cursor and ledger telemetry,
+observational pair summaries, incidents, capability holds, and immutable
+artifact evidence.
+
+The page preserves `UNKNOWN`, `NOT_MEASURED`, and `HOLD_*` states. Missing or
+invalid active generations fail closed with `503`; they never fall back to
+legacy dashboard data or synthetic zero values. Successful responses use
+`Cache-Control: no-store`.
+
+PR-04 grants no mutation, strategy, risk, broker, command, replay, rebuild, or
+execution capability. Template rendering relies on Jinja autoescape and may
+not use `safe`, unrestricted JSON dumps, forms, mutation links, or untrusted
+inline HTML. Remote qualification, merge, and deployment remain outside this
+contract.
